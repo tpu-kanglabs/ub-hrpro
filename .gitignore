@@ -174,3 +174,9 @@ poetry.toml
 pyrightconfig.json
 
 # End of https://www.toptal.com/developers/gitignore/api/python
+
+# Datasets, pretrained weights and training outputs
+/data/
+/weights/
+/runs/
+wandb/
