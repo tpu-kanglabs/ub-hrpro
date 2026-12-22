@@ -1,6 +1,7 @@
 """Snippet features with video- and point-level labels."""
 
 import random
+from pathlib import Path
 
 import numpy as np
 from torch.utils.data import Dataset
@@ -10,25 +11,48 @@ from ..data import Annotations
 
 
 class SnippetFeatures(Dataset):
-    """One video per item, for stage 1."""
+    """One video per item, for stage 1.
+
+    ``features`` names a directory in ``data/<dataset>/features``; several names
+    joined with ``+`` are concatenated along the feature dimension.
+    """
 
     def __init__(self, annotations: Annotations, split: str, features: str):
         self.annotations = annotations
+        self.split = split
         self.ids = annotations.splits[split]
-        self.feature_dir = annotations.paths.features(features)
-        missing = [v for v in self.ids if not self._path(v).exists()]
-        if missing:
-            raise FileNotFoundError(
-                f"{len(missing)} feature files missing in {self.feature_dir}, "
-                f"e.g. {missing[:3]}. Run `ub-hrpro extract` first."
-            )
+        self.dirs = [self._feature_dir(name) for name in features.split("+")]
+        for directory in self.dirs:
+            missing = [v for v in self.ids if not (directory / f"{v}.npy").exists()]
+            if missing:
+                raise FileNotFoundError(
+                    f"{len(missing)} feature files missing in {directory}, "
+                    f"e.g. {missing[:3]}. Run `ub-hrpro extract` first."
+                )
 
-    def _path(self, video_id: str):
-        return self.feature_dir / f"{video_id}.npy"
+    def _feature_dir(self, name: str) -> Path:
+        directory = self.annotations.paths.features(name)
+        # The legacy layout kept its features in features/{train,test}.
+        legacy = self.annotations.format == "legacy" and name == "videomae"
+        if legacy and not directory.exists():
+            return self.annotations.paths.features(self.split)
+        return directory
+
+    def _load(self, video_id: str) -> np.ndarray:
+        arrays = [np.load(d / f"{video_id}.npy") for d in self.dirs]
+        lengths = [len(a) for a in arrays]
+        # Decoders can disagree by a frame, which changes the count by one.
+        if max(lengths) - min(lengths) > 1:
+            raise ValueError(
+                f"Features of {video_id} have different lengths {lengths}; they "
+                "must be extracted with one row per snippet."
+            )
+        joined = np.concatenate([a[: min(lengths)] for a in arrays], axis=1)
+        return joined.astype(np.float32)
 
     @property
     def feature_dim(self) -> int:
-        return np.load(self._path(self.ids[0]), mmap_mode="r").shape[1]
+        return self._load(self.ids[0]).shape[1]
 
     def __len__(self):
         return len(self.ids)
@@ -36,7 +60,7 @@ class SnippetFeatures(Dataset):
     def __getitem__(self, idx):
         video_id = self.ids[idx]
         info = self.annotations.database[video_id]
-        features = np.load(self._path(video_id)).astype(np.float32)
+        features = self._load(video_id)
         class_index = self.annotations.class_index
 
         vid_label = np.zeros(len(class_index), dtype=np.float32)

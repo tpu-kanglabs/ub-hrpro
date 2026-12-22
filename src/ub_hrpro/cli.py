@@ -15,7 +15,7 @@ from .config import Config, load_config
 from .paths import DatasetPaths
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
-data_app = typer.Typer(no_args_is_help=True, help="Download and prepare a dataset.")
+data_app = typer.Typer(no_args_is_help=True, help="Download and inspect a dataset.")
 extract_app = typer.Typer(no_args_is_help=True, help="Extract snippet features.")
 encoder_app = typer.Typer(no_args_is_help=True, help="Train the video encoder.")
 hrpro_app = typer.Typer(no_args_is_help=True, help="Train and evaluate HR-Pro.")
@@ -54,8 +54,24 @@ class EvalStage(str, Enum):
     two = "2"
 
 
+def _single_name(name: str) -> str:
+    if "+" in name:
+        raise typer.BadParameter("'+' is reserved for concatenation")
+    return name
+
+
 Features = Annotated[
-    str, typer.Option(help="Feature set: a directory name in data/<dataset>/features.")
+    str,
+    typer.Option(
+        help="Directory in data/<dataset>/features. Join several with + to "
+        "concatenate them, e.g. videomae+angle."
+    ),
+]
+OutputName = Annotated[
+    str,
+    typer.Option(
+        callback=_single_name, help="Directory created in data/<dataset>/features."
+    ),
 ]
 ExistingFile = Annotated[Path | None, typer.Option(exists=True, dir_okay=False)]
 
@@ -100,38 +116,34 @@ def download(
     data.download(ctx.obj.paths, repo_id, revision)
 
 
-@data_app.command()
-def prepare(
-    ctx: typer.Context,
-    test_ratio: Annotated[float, typer.Option(min=0.0, max=1.0)] = 0.1,
-    seed: int = 0,
-    split_from: Annotated[
-        Path | None,
-        typer.Option(
-            exists=True,
-            help='JSON with "train" and "test" video ids as keys of each, '
-            "such as the released proposal.json.",
-        ),
-    ] = None,
-    force: Annotated[bool, typer.Option(help="Regenerate existing files.")] = False,
-) -> None:
-    """Create gt_full.json, split files and point labels from annotations.toml."""
-    from . import data
+def _annotations(state: State):
+    from .data import Annotations
 
-    data.prepare(
-        ctx.obj.paths,
-        test_ratio=test_ratio,
-        seed=seed,
-        split_from=split_from,
-        force=force,
-    )
+    try:
+        return Annotations.load(state.paths, state.config.data)
+    except (FileNotFoundError, ValueError) as error:
+        raise typer.BadParameter(str(error)) from error
+
+
+@data_app.command()
+def summary(ctx: typer.Context) -> None:
+    """Show the detected format, classes and split sizes."""
+    annotations = _annotations(ctx.obj)
+    typer.echo(f"format: {annotations.format}")
+    typer.echo(f"classes: {len(annotations.class_names)}")
+    for name, ids in annotations.splits.items():
+        typer.echo(f"{name}: {len(ids)} videos")
 
 
 def _videos(state: State) -> dict[str, Path]:
-    from .data import SPLITS, Annotations, find_videos
+    """Every annotated video, so that changing the split needs no re-extraction."""
+    from .data import find_videos
 
-    annotations = Annotations.load(state.paths)
-    ids = [v for split in SPLITS for v in annotations.splits[split]]
+    annotations = _annotations(state)
+    if annotations.format == "toml":
+        ids = list(annotations.points)
+    else:
+        ids = [v for split in annotations.splits.values() for v in split]
     return find_videos(state.paths, ids)
 
 
@@ -139,7 +151,7 @@ def _videos(state: State) -> dict[str, Path]:
 def extract_videomae(
     ctx: typer.Context,
     checkpoint: ExistingFile = None,
-    name: Features = "videomae",
+    name: OutputName = "videomae",
     overwrite: bool = False,
 ) -> None:
     """Extract features with the trained encoder."""
@@ -165,7 +177,7 @@ def extract_videomae(
 def extract_angle(
     ctx: typer.Context,
     landmarker: ExistingFile = None,
-    name: Features = "angle",
+    name: OutputName = "angle",
     overwrite: bool = False,
 ) -> None:
     """Extract MediaPipe hand joint angle features."""
@@ -181,6 +193,26 @@ def extract_angle(
     )
 
 
+@extract_app.command("i3d")
+def extract_i3d(
+    ctx: typer.Context,
+    video_features_dir: Path = Path("third_party/video_features"),
+    name: OutputName = "i3d",
+    overwrite: bool = False,
+) -> None:
+    """Extract two-stream I3D features (RGB and RAFT flow)."""
+    from .features import i3d
+
+    state: State = ctx.obj
+    i3d.extract(
+        _videos(state),
+        video_features_dir,
+        state.paths.features(name),
+        device_name=state.device,
+        overwrite=overwrite,
+    )
+
+
 @encoder_app.command("train")
 def encoder_train(
     ctx: typer.Context,
@@ -189,7 +221,6 @@ def encoder_train(
 ) -> None:
     """Point-supervised contrastive training of VideoMAE v2."""
     from . import weights
-    from .data import Annotations
     from .encoder.train import train_encoder
 
     state: State = ctx.obj
@@ -197,7 +228,7 @@ def encoder_train(
         _init_wandb(state)
     train_encoder(
         state.config.encoder,
-        Annotations.load(state.paths),
+        _annotations(state),
         pretrained or weights.videomae_pretrained(state.weights_dir),
         state.run_dir / "encoder",
         state.device,
@@ -217,12 +248,11 @@ def _init_wandb(state: State) -> None:
 
 
 def _trainer(state: State, features: str):
-    from .data import Annotations
     from .hrpro.engine import Trainer
 
     return Trainer(
         state.config.hrpro,
-        Annotations.load(state.paths),
+        _annotations(state),
         features,
         state.run_dir / "hrpro" / features,
         state.device,

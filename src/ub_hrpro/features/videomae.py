@@ -7,18 +7,10 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-from ..config import SNIPPET_FRAMES
 from ..data import open_video
 from ..encoder.model import build_backbone
 from ..utils import get_device
-
-
-def snippet_indices(num_frames: int) -> list[np.ndarray]:
-    """Non-overlapping windows; a video shorter than one window is padded."""
-    return [
-        np.minimum(np.arange(start, start + SNIPPET_FRAMES), num_frames - 1)
-        for start in range(0, max(num_frames - SNIPPET_FRAMES, 0) + 1, SNIPPET_FRAMES)
-    ]
+from . import snippet_indices
 
 
 @torch.no_grad()

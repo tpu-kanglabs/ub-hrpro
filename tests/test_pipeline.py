@@ -11,12 +11,20 @@ from torch import nn
 from typer.testing import CliRunner
 
 from ub_hrpro.cli import app
+from ub_hrpro.config import DataConfig
+from ub_hrpro.data import Annotations, read_toml_database
 from ub_hrpro.encoder import vit
+from ub_hrpro.features import snippet_indices
+from ub_hrpro.features.angle import pool_snippets
+from ub_hrpro.hrpro.dataset import SnippetFeatures
 from ub_hrpro.hrpro.metrics import evaluate
+from ub_hrpro.paths import DatasetPaths
 
 CLASSES = ["a", "i"]
 FPS = 30.0
 NUM_FRAMES = 96
+# Participants 1 (three videos) and 2 (one video).
+VIDEOS = [f"aiueo_001_202401_t00{i}" for i in range(3)] + ["aiueo_002_202401_t000"]
 
 
 def _write_video(path, seed):
@@ -45,15 +53,14 @@ def workspace(tmp_path, monkeypatch):
     videos = dataset / "continuous" / "videos"
     videos.mkdir(parents=True)
     toml = []
-    for n in range(4):
-        video_id = f"video{n}"
+    for n, video_id in enumerate(VIDEOS):
         _write_video(videos / f"{video_id}.mp4", n)
-        toml.append(f"[{video_id}]\nduration = {NUM_FRAMES / FPS}\nfps = {FPS}")
+        toml.append(f'["{video_id}"]\nduration = {NUM_FRAMES / FPS}\nfps = {FPS}')
         for label_id, (label, segment) in enumerate(
             zip(CLASSES, ([0.2, 1.2], [1.8, 2.8]))
         ):
             toml.append(
-                f'[[{video_id}.annotations]]\nlabel = "{label}"\n'
+                f'[["{video_id}".annotations]]\nlabel = "{label}"\n'
                 f"label_id = {label_id}\nsegment = {segment}"
             )
     (dataset / "annotations.toml").write_text("\n".join(toml))
@@ -61,8 +68,32 @@ def workspace(tmp_path, monkeypatch):
     return tmp_path
 
 
+def make_legacy(dataset):
+    """Rewrite the toy dataset in the layout used for the paper."""
+    database = read_toml_database(dataset / "annotations.toml")
+    (dataset / "annotations.toml").unlink()
+    (dataset / "gt_full.json").write_text(json.dumps({"database": database}))
+    (dataset / "split_train.txt").write_text("\n".join(VIDEOS[:3]))
+    (dataset / "split_test.txt").write_text(VIDEOS[3])
+    (dataset / "point_labels").mkdir()
+    rows = ["class,class_index,start_frame,stop_frame,video_id,point"]
+    rows += [
+        f"{label},{i},0,1,{video_id},{20 + 40 * i}"
+        for video_id in VIDEOS
+        for i, label in enumerate(CLASSES)
+    ]
+    (dataset / "point_labels" / "point_gaussian.csv").write_text("\n".join(rows))
+
+
+def write_features(directory, ids, rows, dim):
+    directory.mkdir(parents=True, exist_ok=True)
+    for video_id in ids:
+        np.save(directory / f"{video_id}.npy", np.random.rand(rows, dim))
+
+
 def run(*args):
     settings = [
+        "data.test_participants=[2]",
         "encoder.model=tiny",
         "encoder.epochs=1",
         "encoder.batch_size=2",
@@ -92,14 +123,13 @@ def test_pipeline(workspace, monkeypatch):
     data = workspace / "data" / "toy"
     runs = workspace / "runs" / "toy"
 
-    run("data", "prepare", "--test-ratio", "0.25")
-    assert len((data / "split_train.txt").read_text().split()) == 3
-    assert len((data / "split_test.txt").read_text().split()) == 1
-    assert "a,0,6,36,video0,21" in (data / "points.csv").read_text()
+    summary = run("data", "summary")
+    assert "format: toml" in summary
+    assert "train: 3 videos" in summary and "test: 1 videos" in summary
 
     run("encoder", "train", "--pretrained", str(pretrained))
     run("extract", "videomae")
-    assert np.load(data / "features" / "videomae" / "video0.npy").shape == (6, 32)
+    assert np.load(data / "features" / "videomae" / f"{VIDEOS[0]}.npy").shape == (6, 32)
 
     run("hrpro", "train")
     for name in ("stage1.pt", "stage2.pt", "proposals.json", "metrics.json"):
@@ -111,20 +141,65 @@ def test_pipeline(workspace, monkeypatch):
     assert len(json.loads(predictions.read_text())) == 1
 
 
-def test_prepare_keeps_existing_split(workspace):
+def test_split_files_and_missing_videos(workspace):
     data = workspace / "data" / "toy"
-    (data / "split_train.txt").write_text("video0\n")
-    (data / "split_test.txt").write_text("video1\n")
-    run("data", "prepare")
-    assert (data / "split_train.txt").read_text() == "video0\n"
+    (data / "continuous" / "videos" / f"{VIDEOS[0]}.mp4").unlink()
+    assert "train: 2 videos" in run("data", "summary")
+    (data / "split_train.txt").write_text(VIDEOS[1])
+    (data / "split_test.txt").write_text(VIDEOS[2])
+    assert "train: 1 videos" in run("data", "summary")
 
 
-def test_split_skips_videos_without_file(workspace):
+def test_max_label_id_drops_whole_videos(workspace):
     data = workspace / "data" / "toy"
-    (data / "continuous" / "videos" / "video0.mp4").unlink()
-    run("data", "prepare")
-    ids = (data / "split_train.txt").read_text() + (data / "split_test.txt").read_text()
-    assert sorted(ids.split()) == ["video1", "video2", "video3"]
+    path = data / "annotations.toml"
+    # The last video (participant 2) gets a label outside of the basic kana.
+    head, _, tail = path.read_text().rpartition('label = "i"\nlabel_id = 1')
+    path.write_text(head + 'label = "ga"\nlabel_id = 46' + tail)
+    (data / "split_train.txt").write_text("\n".join(VIDEOS[:2]))
+    (data / "split_test.txt").write_text("\n".join(VIDEOS[2:]))
+    cfg = DataConfig(max_label_id=45)
+    annotations = Annotations.load(DatasetPaths(data), cfg)
+    assert annotations.class_names == CLASSES
+    assert annotations.splits["test"] == [VIDEOS[2]]
+
+
+def test_concatenated_features(workspace):
+    data = workspace / "data" / "toy"
+    write_features(data / "features" / "videomae", VIDEOS, 6, 32)
+    write_features(data / "features" / "angle", VIDEOS, 6, 20)
+    annotations = Annotations.load(
+        DatasetPaths(data), DataConfig(test_participants=[2])
+    )
+    train = SnippetFeatures(annotations, "train", "videomae+angle")
+    sample = train[0]["data"]
+    assert sample.shape == (6, 52)
+    angle = np.load(data / "features" / "angle" / f"{train.ids[0]}.npy")
+    np.testing.assert_allclose(sample[:, 32:], angle, rtol=1e-6)
+
+    # 52 is not divisible by the default 8 heads.
+    output = run("hrpro", "train", "--features", "videomae+angle")
+    assert "Using 4 attention heads" in output
+    run("hrpro", "eval", "--features", "videomae+angle")
+
+
+def test_legacy_format(workspace):
+    data = workspace / "data" / "toy"
+    make_legacy(data)
+    for split, ids in (("train", VIDEOS[:3]), ("test", VIDEOS[3:])):
+        write_features(data / "features" / split, ids, 6, 32)
+    assert "format: legacy" in run("data", "summary")
+    run("hrpro", "train")
+    assert "average_mAP" in run("hrpro", "eval")
+
+
+def test_snippet_windows_match_between_extractors():
+    for num_frames in (1, 15, 16, 31, 32, 33, 96):
+        angles = pool_snippets(np.zeros((num_frames, 20)))
+        assert len(snippet_indices(num_frames)) == len(angles)
+        windows = snippet_indices(num_frames, extra=1)
+        assert len(windows) == len(angles)
+        assert all(len(w) == 17 and w.max() < num_frames for w in windows)
 
 
 def test_perfect_predictions_score_one():

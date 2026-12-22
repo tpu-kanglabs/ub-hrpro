@@ -14,16 +14,17 @@ class DatasetPaths:
     def annotations(self) -> Path:
         return self.root / "annotations.toml"
 
+    def split(self, name: str) -> Path:
+        return self.root / f"split_{name}.txt"
+
+    def features(self, name: str) -> Path:
+        return self.root / "features" / name
+
+    # Legacy format only.
     @property
     def ground_truth(self) -> Path:
         return self.root / "gt_full.json"
 
     @property
     def points(self) -> Path:
-        return self.root / "points.csv"
-
-    def split(self, name: str) -> Path:
-        return self.root / f"split_{name}.txt"
-
-    def features(self, name: str) -> Path:
-        return self.root / "features" / name
+        return self.root / "point_labels" / "point_gaussian.csv"

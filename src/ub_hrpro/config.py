@@ -1,6 +1,7 @@
 """Experiment configuration. Defaults reproduce the settings used in the paper."""
 
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -11,6 +12,20 @@ SNIPPET_FRAMES = 16
 
 class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class DataConfig(_Strict):
+    """How ``data/<dataset>`` is read and split."""
+
+    # auto: annotations.toml if present, else the legacy gt_full.json layout.
+    format: Literal["auto", "toml", "legacy"] = "auto"
+    # The settings below apply to the toml format only. ub-MOJI has no official
+    # split, so whole participants are held out (the split of rmuraix/tal-next).
+    # Split files in the dataset directory take precedence.
+    test_participants: list[int] = [8, 13, 15, 17]
+    exclude_participants: list[int] = []
+    # Keep only videos whose labels are all <= this id (45: the 46 basic kana).
+    max_label_id: int | None = None
 
 
 class EncoderConfig(_Strict):
@@ -73,6 +88,7 @@ class HRProConfig(_Strict):
 
 
 class Config(_Strict):
+    data: DataConfig = DataConfig()
     encoder: EncoderConfig = EncoderConfig()
     hrpro: HRProConfig = HRProConfig()
 

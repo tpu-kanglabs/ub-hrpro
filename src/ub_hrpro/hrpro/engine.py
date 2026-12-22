@@ -44,10 +44,15 @@ class Trainer:
         self.data = {s: SnippetFeatures(annotations, s, features) for s in SPLITS}
         self.feature_dim = self.data["train"].feature_dim
         if self.feature_dim % cfg.rab_heads:
-            raise ValueError(
-                f"hrpro.rab_heads={cfg.rab_heads} must divide the feature "
-                f"dimension {self.feature_dim} of '{features}'"
+            # e.g. 788 = 768 (VideoMAE) + 20 (angles) cannot be split in 8 heads.
+            heads = max(
+                h for h in range(1, cfg.rab_heads + 1) if self.feature_dim % h == 0
             )
+            print(
+                f"Using {heads} attention heads instead of {cfg.rab_heads}: the "
+                f"feature dimension of '{features}' is {self.feature_dim}"
+            )
+            self.cfg = cfg = cfg.model_copy(update={"rab_heads": heads})
         run_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------ helpers

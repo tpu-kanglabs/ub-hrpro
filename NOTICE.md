@@ -57,3 +57,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## v-iashin/video_features
+
+https://github.com/v-iashin/video_features
+
+Included as a git submodule in `third_party/video_features` for I3D and RAFT
+feature extraction. It is distributed under the MIT License; see its `LICENSE`
+file and documentation for the licenses of the models it bundles.
